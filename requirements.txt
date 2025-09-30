@@ -1,0 +1,13 @@
+streamlit
+unstructured[all-docs]
+langchain-chroma
+langchain
+langchain-community
+langchain-openai
+langgraph
+python-dotenv
+chromadb
+python-docx
+python-pptx
+pydantic
+rank_bm25
