@@ -11,15 +11,9 @@ import asyncio
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# Document processing imports
-from unstructured.partition.pdf import partition_pdf
-from unstructured.partition.docx import partition_docx
-from unstructured.partition.pptx import partition_pptx
-from unstructured.partition.text import partition_text
-from unstructured.partition.md import partition_md
-from unstructured.partition.html import partition_html
-from unstructured.partition.auto import partition
-from unstructured.chunking.title import chunk_by_title
+# Document processing imports - LlamaParse
+from llama_parse import LlamaParse
+from llama_index.core.schema import Document as LlamaDocument
 
 # LangChain imports
 from langchain_core.documents import Document
@@ -800,64 +794,79 @@ def get_file_type(file_name: str) -> str:
     return extension
 
 def partition_document(file_path: str, file_name: str):
-    """Extract elements from various document types using unstructured"""
-    st.session_state.processing_status = f"📄 Partitioning document: {file_name}"
-
-    file_type = get_file_type(file_name)
+    """Extract elements from various document types using LlamaParse"""
+    st.session_state.processing_status = f"📄 Parsing document with LlamaParse: {file_name}"
 
     try:
-        if file_type == '.pdf':
-            elements = partition_pdf(
-                filename=file_path,
-                strategy="hi_res",
-                infer_table_structure=True,
-                extract_image_block_types=["Image"],
-                extract_image_block_to_payload=True
-            )
-        elif file_type == '.docx':
-            elements = partition_docx(
-                filename=file_path,
-                infer_table_structure=True
-            )
-        elif file_type == '.pptx':
-            elements = partition_pptx(
-                filename=file_path,
-                infer_table_structure=True
-            )
-        elif file_type in ['.txt', '.text']:
-            elements = partition_text(filename=file_path)
-        elif file_type in ['.md', '.markdown']:
-            elements = partition_md(filename=file_path)
-        elif file_type in ['.html', '.htm']:
-            elements = partition_html(filename=file_path)
-        else:
-            # Try auto-detection for other file types
-            st.warning(f"Using auto-detection for {file_name}")
-            elements = partition(filename=file_path)
+        # Initialize LlamaParse with API key from environment
+        parser = LlamaParse(
+            api_key=os.getenv("LLAMA_CLOUD_API_KEY"),
+            result_type="markdown",  # Get markdown with tables
+            parsing_instruction="Extract text, tables, and images. Preserve table structure in markdown format.",
+            language="en",
+            gpt4o_mode=False,  # Use balanced mode (0.3 cents/page)
+            verbose=True
+        )
+
+        # Parse the document
+        documents = parser.load_data(file_path)
+
+        st.session_state.processing_status = f"✅ Parsed {len(documents)} pages from {file_name}"
+        return documents
 
     except Exception as e:
-        st.error(f"Error processing {file_name}: {e}")
+        st.error(f"Error processing {file_name} with LlamaParse: {e}")
+        st.info("💡 Make sure LLAMA_CLOUD_API_KEY is set in your .env file")
         return []
 
-    st.session_state.processing_status = f"✅ Extracted {len(elements)} elements from {file_name}"
-    return elements
-
-def create_chunks_by_title(elements):
-    """Create intelligent chunks using title-based strategy"""
+def create_chunks_by_title(documents):
+    """Create intelligent chunks from LlamaParse documents"""
     st.session_state.processing_status = "🔨 Creating smart chunks..."
 
-    chunks = chunk_by_title(
-        elements,
-        max_characters=3000,
-        new_after_n_chars=2400,
-        combine_text_under_n_chars=500
-    )
+    chunks = []
+    for doc in documents:
+        # Get markdown content
+        text = doc.text
+
+        # Split by markdown headers to create semantic chunks
+        sections = []
+        current_section = ""
+
+        for line in text.split('\n'):
+            # Check if line is a header
+            if line.startswith('#'):
+                if current_section.strip():
+                    sections.append(current_section.strip())
+                current_section = line + '\n'
+            else:
+                current_section += line + '\n'
+
+                # If chunk gets too big, split it
+                if len(current_section) > 3000:
+                    sections.append(current_section.strip())
+                    current_section = ""
+
+        # Add last section
+        if current_section.strip():
+            sections.append(current_section.strip())
+
+        # Create LlamaDocument objects for each chunk
+        for i, section in enumerate(sections):
+            chunk_doc = LlamaDocument(
+                text=section,
+                metadata={
+                    **doc.metadata,
+                    'chunk_id': i,
+                    'source_page': doc.metadata.get('page_label', 'unknown')
+                }
+            )
+            chunks.append(chunk_doc)
 
     st.session_state.processing_status = f"✅ Created {len(chunks)} chunks"
     return chunks
 
 def separate_content_types(chunk):
-    """Analyze what types of content are in a chunk"""
+    """Analyze what types of content are in a chunk (markdown-based)"""
     content_data = {
         'text': chunk.text,
         'tables': [],
@@ -865,19 +874,33 @@ def separate_content_types(chunk):
         'types': ['text']
     }
 
-    if hasattr(chunk, 'metadata') and hasattr(chunk.metadata, 'orig_elements'):
-        for element in chunk.metadata.orig_elements:
-            element_type = type(element).__name__
+    # Check for markdown tables
+    if '|' in chunk.text and '---' in chunk.text:
+        content_data['types'].append('table')
+        # Extract tables from markdown
+        lines = chunk.text.split('\n')
+        current_table = []
+        in_table = False
 
-            if element_type == 'Table':
-                content_data['types'].append('table')
-                table_html = getattr(element.metadata, 'text_as_html', element.text)
-                content_data['tables'].append(table_html)
+        for line in lines:
+            if '|' in line:
+                in_table = True
+                current_table.append(line)
+            elif in_table and current_table:
+                # Convert markdown table to HTML for compatibility
+                table_md = '\n'.join(current_table)
+                content_data['tables'].append(table_md)
+                current_table = []
+                in_table = False
 
-            elif element_type == 'Image':
-                if hasattr(element, 'metadata') and hasattr(element.metadata, 'image_base64'):
-                    content_data['types'].append('image')
-                    content_data['images'].append(element.metadata.image_base64)
+        # Add last table if exists
+        if current_table:
+            table_md = '\n'.join(current_table)
+            content_data['tables'].append(table_md)
+
+    # Check for images (LlamaParse includes image references in markdown)
+    if '![' in chunk.text or 'image' in chunk.text.lower():
+        content_data['types'].append('image')
 
     content_data['types'] = list(set(content_data['types']))
     return content_data
