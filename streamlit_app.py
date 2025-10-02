@@ -2,9 +2,14 @@ import streamlit as st
 import os
 import json
 import tempfile
-from typing import List, Dict, Any
+import shutil
+import sqlite3
+import uuid
+from datetime import datetime
+from typing import List, Dict, Any, Optional
 import asyncio
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Document processing imports
 from unstructured.partition.pdf import partition_pdf
@@ -32,9 +37,55 @@ from pydantic import BaseModel, Field
 # LangGraph imports (direct imports to avoid __init__.py issues)
 from langgraph.constants import END, START
 from langgraph.graph.state import StateGraph
+from langchain_core.messages import AIMessage, HumanMessage, BaseMessage
 
 # Load environment variables
 load_dotenv()
+
+# Database paths
+SESSIONS_DB_PATH = "sessions_metadata.db"  # Session metadata and messages
+
+# Initialize session database
+def init_session_metadata_db():
+    """Initialize lightweight database for session UI metadata only"""
+    conn = sqlite3.connect(SESSIONS_DB_PATH)
+    cursor = conn.cursor()
+
+    # Minimal sessions table (just for UI display)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS session_metadata (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT,
+            created_at TIMESTAMP,
+            updated_at TIMESTAMP,
+            is_active BOOLEAN DEFAULT 1
+        )
+    """)
+
+    # Messages table for conversation history
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS thread_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (thread_id) REFERENCES session_metadata(thread_id)
+        )
+    """)
+
+    # Index for faster message retrieval
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_thread_messages_thread_id
+        ON thread_messages(thread_id, position)
+    """)
+
+    conn.commit()
+    conn.close()
+
+# Initialize on import
+init_session_metadata_db()
 
 # Configure Streamlit page
 st.set_page_config(
@@ -57,6 +108,194 @@ if "bm25_retriever" not in st.session_state:
     st.session_state.bm25_retriever = None
 if "ensemble_retriever" not in st.session_state:
     st.session_state.ensemble_retriever = None
+if "db_loaded" not in st.session_state:
+    st.session_state.db_loaded = False
+if "enable_validation" not in st.session_state:
+    st.session_state.enable_validation = False  # Disable by default for speed
+if "use_fast_model" not in st.session_state:
+    st.session_state.use_fast_model = False  # Use GPT-4o-mini for simple queries
+if "current_session_id" not in st.session_state:
+    st.session_state.current_session_id = None
+
+# Simplified Session Management (Metadata Only)
+def create_new_thread() -> str:
+    """Create a new conversation thread"""
+    thread_id = str(uuid.uuid4())
+    conn = sqlite3.connect(SESSIONS_DB_PATH)
+    cursor = conn.cursor()
+
+    now = datetime.now().isoformat()
+    cursor.execute("""
+        INSERT INTO session_metadata (thread_id, title, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+    """, (thread_id, "New Chat", now, now))
+
+    conn.commit()
+    conn.close()
+
+    return thread_id
+
+def get_thread_title(thread_id: str) -> str:
+    """Get thread title"""
+    conn = sqlite3.connect(SESSIONS_DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT title FROM session_metadata WHERE thread_id = ?", (thread_id,))
+    result = cursor.fetchone()
+    conn.close()
+    return result[0] if result else "Unknown Session"
+
+def update_thread_title(thread_id: str, first_message: str):
+    """Update thread title from first message"""
+    title = first_message[:50] + "..." if len(first_message) > 50 else first_message
+
+    conn = sqlite3.connect(SESSIONS_DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        UPDATE session_metadata
+        SET title = ?, updated_at = ?
+        WHERE thread_id = ?
+    """, (title, datetime.now().isoformat(), thread_id))
+    conn.commit()
+    conn.close()
+
+def update_thread_timestamp(thread_id: str):
+    """Update thread's last activity timestamp"""
+    conn = sqlite3.connect(SESSIONS_DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        UPDATE session_metadata
+        SET updated_at = ?
+        WHERE thread_id = ?
+    """, (datetime.now().isoformat(), thread_id))
+    conn.commit()
+    conn.close()
+
+def get_all_threads() -> List[Dict]:
+    """Get all active threads ordered by most recent"""
+    conn = sqlite3.connect(SESSIONS_DB_PATH)
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT thread_id, title, created_at, updated_at
+        FROM session_metadata
+        WHERE is_active = 1
+        ORDER BY updated_at DESC
+    """)
+
+    threads = []
+    for row in cursor.fetchall():
+        threads.append({
+            "thread_id": row[0],
+            "title": row[1],
+            "created_at": row[2],
+            "updated_at": row[3]
+        })
+
+    conn.close()
+    return threads
+
+def deactivate_thread(thread_id: str):
+    """Mark thread as inactive"""
+    conn = sqlite3.connect(SESSIONS_DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE session_metadata SET is_active = 0 WHERE thread_id = ?", (thread_id,))
+    conn.commit()
+    conn.close()
+
+def save_messages_to_db(thread_id: str, messages: List[BaseMessage]):
+    """Save messages to our simple messages table"""
+    conn = sqlite3.connect(SESSIONS_DB_PATH)
+    cursor = conn.cursor()
+
+    # First, clear existing messages for this thread
+    cursor.execute("DELETE FROM thread_messages WHERE thread_id = ?", (thread_id,))
+
+    # Save all messages
+    for idx, msg in enumerate(messages):
+        role = "user" if isinstance(msg, HumanMessage) else "assistant"
+        cursor.execute("""
+            INSERT INTO thread_messages (thread_id, role, content, position)
+            VALUES (?, ?, ?, ?)
+        """, (thread_id, role, msg.content, idx))
+
+    conn.commit()
+    conn.close()
+
+def get_conversation_history(thread_id: str) -> List[BaseMessage]:
+    """Get conversation history from our database"""
+    try:
+        conn = sqlite3.connect(SESSIONS_DB_PATH)
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT role, content
+            FROM thread_messages
+            WHERE thread_id = ?
+            ORDER BY position ASC
+        """, (thread_id,))
+
+        messages = []
+        for row in cursor.fetchall():
+            role, content = row
+            if role == "user":
+                messages.append(HumanMessage(content=content))
+            else:
+                messages.append(AIMessage(content=content))
+
+        conn.close()
+        return messages
+    except Exception as e:
+        return []
+
+def summarize_messages_for_context(messages: List[BaseMessage]) -> str:
+    """Summarize old messages to save tokens"""
+    if len(messages) <= 6:
+        # Return all messages if conversation is short
+        context = "PREVIOUS CONVERSATION:\n\n"
+        for msg in messages:
+            role = "USER" if isinstance(msg, HumanMessage) else "ASSISTANT"
+            context += f"{role}: {msg.content}\n\n"
+        return context
+
+    # Summarize old messages, keep recent ones verbatim
+    old_messages = messages[:-4]
+    recent_messages = messages[-4:]
+
+    try:
+        # Build text from old messages
+        old_conversation = ""
+        for msg in old_messages:
+            role = "USER" if isinstance(msg, HumanMessage) else "ASSISTANT"
+            old_conversation += f"{role}: {msg.content}\n\n"
+
+        # Summarize using GPT-4o-mini
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+        summary_prompt = f"""Summarize this conversation history concisely:
+
+{old_conversation}
+
+Provide a brief summary (2-4 sentences) preserving key facts and context."""
+
+        summary = llm.invoke([HumanMessage(content=summary_prompt)])
+
+        # Build final context
+        context = f"CONVERSATION SUMMARY:\n{summary.content}\n\n"
+        context += "RECENT MESSAGES:\n\n"
+
+        for msg in recent_messages:
+            role = "USER" if isinstance(msg, HumanMessage) else "ASSISTANT"
+            context += f"{role}: {msg.content}\n\n"
+
+        return context
+
+    except Exception as e:
+        st.warning(f"Could not summarize: {e}")
+        # Fallback: just use recent messages
+        context = "RECENT MESSAGES:\n\n"
+        for msg in recent_messages:
+            role = "USER" if isinstance(msg, HumanMessage) else "ASSISTANT"
+            context += f"{role}: {msg.content}\n\n"
+        return context
 
 # Query complexity detection
 class QueryComplexity(BaseModel):
@@ -81,8 +320,9 @@ class AnswerValidation(BaseModel):
     validation_issues: List[str] = Field(description="List of specific issues found (empty if valid)")
     correct_reasoning: str = Field(description="The correct logical reasoning if issues were found")
 
-# LangGraph State
+# LangGraph State with Messages (for memory)
 class QueryProcessingState(TypedDict):
+    messages: Annotated[List[BaseMessage], "Conversation history"]
     original_query: str
     complexity_assessment: QueryComplexity
     decomposition: QueryDecomposition
@@ -96,7 +336,8 @@ def assess_query_complexity_node(state: QueryProcessingState):
     """Determine if query needs decomposition or can be handled simply"""
     query = state["original_query"]
 
-    llm = ChatOpenAI(model="gpt-4o", temperature=0)
+    # Use faster model for complexity assessment
+    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
     structured_llm = llm.with_structured_output(QueryComplexity)
 
     prompt = f"""Assess whether this query is simple or complex:
@@ -125,7 +366,8 @@ def decompose_query_node(state: QueryProcessingState):
     """Decompose complex query using structured output"""
     original_query = state["original_query"]
 
-    llm = ChatOpenAI(model="gpt-4o", temperature=0)
+    # Use faster model for query decomposition
+    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
     structured_llm = llm.with_structured_output(QueryDecomposition)
 
     prompt = f"""Break down this complex question into 2-4 simpler, focused sub-questions.
@@ -158,10 +400,10 @@ def simple_search_node(state: QueryProcessingState):
 
     # Use EnsembleRetriever for true hybrid search (BM25 + Vector with RRF)
     docs = ensemble_retriever.invoke(query)
-    return {"retrieved_docs": docs[:5]}  # Limit for simple queries
+    return {"retrieved_docs": docs[:3]}  # Limit for simple queries (reduced from 5)
 
 def hybrid_search_node(state: QueryProcessingState):
-    """Perform comprehensive hybrid search for complex queries with sub-queries"""
+    """Perform comprehensive hybrid search for complex queries with sub-queries (parallelized)"""
     decomposition = state["decomposition"]
     ensemble_retriever = st.session_state.ensemble_retriever
 
@@ -176,27 +418,37 @@ def hybrid_search_node(state: QueryProcessingState):
     all_docs = []
     seen_docs = set()
 
-    # Search for original query using hybrid search
-    original_docs = ensemble_retriever.invoke(state["original_query"])
-    for doc in original_docs:
-        doc_id = f"{doc.metadata.get('source_file', '')}_{doc.metadata.get('chunk_id', 0)}"
-        if doc_id not in seen_docs:
-            all_docs.append(doc)
-            seen_docs.add(doc_id)
+    # Combine original query and all sub-queries for parallel search
+    all_queries = [state["original_query"]] + decomposition.sub_queries
 
-    # Search for each sub-query using hybrid search
-    for sub_query in decomposition.sub_queries:
+    # Parallel search using ThreadPoolExecutor
+    def search_query(query):
+        """Helper function to search a single query"""
         try:
-            sub_docs = ensemble_retriever.invoke(sub_query)
-            for doc in sub_docs:
-                doc_id = f"{doc.metadata.get('source_file', '')}_{doc.metadata.get('chunk_id', 0)}"
-                if doc_id not in seen_docs:
-                    all_docs.append(doc)
-                    seen_docs.add(doc_id)
+            return ensemble_retriever.invoke(query)
         except Exception as e:
-            st.warning(f"Error retrieving for sub-query '{sub_query}': {e}")
+            st.warning(f"Error retrieving for query '{query}': {e}")
+            return []
 
-    return {"retrieved_docs": all_docs[:8]}  # Limit for comprehensive but manageable results
+    # Execute all searches in parallel (reduced workers for faster startup)
+    with ThreadPoolExecutor(max_workers=min(len(all_queries), 3)) as executor:
+        # Submit all search tasks
+        future_to_query = {executor.submit(search_query, query): query for query in all_queries}
+
+        # Collect results as they complete
+        for future in as_completed(future_to_query):
+            query = future_to_query[future]
+            try:
+                docs = future.result()
+                for doc in docs:
+                    doc_id = f"{doc.metadata.get('source_file', '')}_{doc.metadata.get('chunk_id', 0)}"
+                    if doc_id not in seen_docs:
+                        all_docs.append(doc)
+                        seen_docs.add(doc_id)
+            except Exception as e:
+                st.warning(f"Error processing results for query '{query}': {e}")
+
+    return {"retrieved_docs": all_docs[:5]}  # Limit for faster processing (reduced from 8)
 
 def route_after_complexity_assessment(state: QueryProcessingState):
     """Route to appropriate processing based on complexity"""
@@ -289,14 +541,44 @@ def regenerate_answer_node(state: QueryProcessingState):
 
     return {"final_answer": answer, "regeneration_attempts": attempts}
 
-def generate_final_answer_with_decomposition(chunks, query, decomposition, is_regeneration=False, attempt_number=1, validation_feedback=None):
-    """Generate comprehensive answer considering the query decomposition"""
+def generate_final_answer_with_decomposition(chunks, query, decomposition, is_regeneration=False, attempt_number=1, validation_feedback=None, stream=False, conversation_context=None):
+    """Generate comprehensive answer considering the query decomposition with optional streaming and conversation context"""
     try:
-        llm = ChatOpenAI(model="gpt-4o", temperature=0)
+        # Use fast model if enabled (for complex queries without images)
+        has_images = any(
+            "original_content" in chunk.metadata and
+            json.loads(chunk.metadata["original_content"]).get("images_base64", [])
+            for chunk in chunks
+        )
 
-        prompt_text = f"""Based on the following documents, please answer this question comprehensively.
+        # Use GPT-4o-mini for text-only queries if fast mode enabled
+        use_mini = st.session_state.get("use_fast_model", False) and not has_images
+        model = "gpt-4o-mini" if use_mini else "gpt-4o"
+
+        llm = ChatOpenAI(model=model, temperature=0, streaming=stream)
+
+        prompt_text = ""
+
+        # Add conversation context if available
+        if conversation_context:
+            prompt_text += f"""{conversation_context}
+---
+
+Based on the conversation history above and the following documents, please answer this question comprehensively.
+
+If this question refers to previous messages, use the conversation history to understand the context.
 
 Original Question: {query}
+
+"""
+        else:
+            prompt_text += f"""Based on the following documents, please answer this question comprehensively.
+
+Original Question: {query}
+
+"""
+
+        prompt_text += f"""
 
 Query Analysis: {decomposition.reasoning}
 
@@ -358,6 +640,11 @@ Please be extra careful with:
 """
 
         prompt_text += """
+IMPORTANT - Format mathematical formulas using LaTeX notation:
+- For inline math, use single dollar signs: $E = mc^2$
+- For display math (centered equations), use double dollar signs: $$E = mc^2$$
+- Example: The uncertainty principle is $$\\Delta x \\cdot \\Delta p \\geq \\frac{h}{4\\pi}$$
+
 Please provide a direct, comprehensive answer that:
 1. Answers the ORIGINAL question directly (not the sub-questions explicitly)
 2. Shows your step-by-step reasoning and calculations
@@ -384,8 +671,13 @@ ANSWER:"""
                     })
 
         message = HumanMessage(content=message_content)
-        response = llm.invoke([message])
-        return response.content
+
+        if stream:
+            # Return streaming generator
+            return llm.stream([message])
+        else:
+            response = llm.invoke([message])
+            return response.content
 
     except Exception as e:
         st.error(f"Answer generation failed: {e}")
@@ -393,7 +685,7 @@ ANSWER:"""
 
 # Create LangGraph workflow
 def create_adaptive_query_workflow():
-    """Create LangGraph workflow that adapts to query complexity with validation"""
+    """Create LangGraph workflow"""
     workflow = StateGraph(QueryProcessingState)
 
     # Add nodes
@@ -423,22 +715,27 @@ def create_adaptive_query_workflow():
     workflow.add_edge("simple_search", "generate_answer")
     workflow.add_edge("hybrid_search", "generate_answer")
 
-    # Add validation flow
-    workflow.add_edge("generate_answer", "validate_answer")
+    # Add validation flow (only if enabled)
+    if st.session_state.get("enable_validation", False):
+        workflow.add_edge("generate_answer", "validate_answer")
 
-    # Conditional routing after validation
-    workflow.add_conditional_edges(
-        "validate_answer",
-        route_after_validation,
-        {
-            "regenerate_answer": "regenerate_answer",
-            END: END
-        }
-    )
+        # Conditional routing after validation
+        workflow.add_conditional_edges(
+            "validate_answer",
+            route_after_validation,
+            {
+                "regenerate_answer": "regenerate_answer",
+                END: END
+            }
+        )
 
-    # After regeneration, validate again
-    workflow.add_edge("regenerate_answer", "validate_answer")
+        # After regeneration, validate again
+        workflow.add_edge("regenerate_answer", "validate_answer")
+    else:
+        # Skip validation - go directly to END
+        workflow.add_edge("generate_answer", END)
 
+    # Compile workflow
     return workflow.compile()
 
 def process_query_with_adaptive_workflow(query: str) -> str:
@@ -687,7 +984,56 @@ def summarise_chunks(chunks, file_name):
     st.session_state.processing_status = f"✅ Processed {len(langchain_documents)} chunks from {file_name}"
     return langchain_documents
 
-def create_hybrid_retrieval_system(documents):
+def load_persisted_database(persist_directory="dbv1/chroma_db"):
+    """Load persisted ChromaDB if it exists"""
+    if not os.path.exists(persist_directory):
+        return None
+
+    try:
+        embedding_model = OpenAIEmbeddings(model="text-embedding-3-small")
+        vectorstore = Chroma(
+            persist_directory=persist_directory,
+            embedding_function=embedding_model,
+            collection_metadata={"hnsw:space": "cosine"}
+        )
+
+        # Check if vectorstore has any documents
+        collection = vectorstore._collection
+        if collection.count() > 0:
+            st.success(f"✅ Loaded persisted database with {collection.count()} documents from {persist_directory}")
+
+            # Get all documents for BM25
+            all_docs = vectorstore.get()
+            if all_docs and all_docs['documents']:
+                # Reconstruct Document objects for BM25
+                documents = []
+                for i, doc_text in enumerate(all_docs['documents']):
+                    metadata = all_docs['metadatas'][i] if all_docs.get('metadatas') else {}
+                    documents.append(Document(page_content=doc_text, metadata=metadata))
+
+                # Create BM25 retriever
+                bm25_retriever = BM25Retriever.from_documents(documents)
+                bm25_retriever.k = 4
+                st.session_state.bm25_retriever = bm25_retriever
+
+                # Create vector retriever
+                vector_retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
+
+                # Create ensemble retriever
+                ensemble_retriever = EnsembleRetriever(
+                    retrievers=[bm25_retriever, vector_retriever],
+                    weights=[0.4, 0.6]
+                )
+                st.session_state.ensemble_retriever = ensemble_retriever
+
+            return vectorstore
+        else:
+            return None
+    except Exception as e:
+        st.warning(f"Could not load persisted database: {e}")
+        return None
+
+def create_hybrid_retrieval_system(documents, persist_directory="dbv1/chroma_db"):
     """Create hybrid retrieval system with dense (vector) + sparse (BM25) search"""
     st.session_state.processing_status = "🔮 Creating hybrid retrieval system (Dense + Sparse)..."
 
@@ -698,7 +1044,8 @@ def create_hybrid_retrieval_system(documents):
         vectorstore = Chroma.from_documents(
             documents=documents,
             embedding=embedding_model,
-            collection_metadata={"hnsw:space": "cosine"}
+            collection_metadata={"hnsw:space": "cosine"},
+            persist_directory=persist_directory
         )
         st.session_state.vectorstore = vectorstore
     else:
@@ -738,7 +1085,8 @@ def create_hybrid_retrieval_system(documents):
 def validate_answer_logic(query: str, answer: str, context_docs: List[Document]) -> AnswerValidation:
     """Validate the logical correctness of the answer"""
     try:
-        llm = ChatOpenAI(model="gpt-4o", temperature=0)
+        # Use faster model for validation
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
         structured_llm = llm.with_structured_output(AnswerValidation)
 
         # Extract context text for validation
@@ -792,12 +1140,40 @@ If you find issues, provide the CORRECT reasoning."""
             correct_reasoning=""
         )
 
-def generate_final_answer(chunks, query, is_regeneration=False, attempt_number=1, validation_feedback=None):
-    """Generate final answer using multimodal content"""
+def generate_final_answer(chunks, query, is_regeneration=False, attempt_number=1, validation_feedback=None, stream=False, conversation_context=None):
+    """Generate final answer using multimodal content with optional streaming and conversation context"""
     try:
-        llm = ChatOpenAI(model="gpt-4o", temperature=0)
+        # Use fast model if enabled (for simple queries without images)
+        has_images = any(
+            "original_content" in chunk.metadata and
+            json.loads(chunk.metadata["original_content"]).get("images_base64", [])
+            for chunk in chunks
+        )
 
-        prompt_text = f"""Based on the following documents, please answer this question: {query}
+        # Use GPT-4o-mini for simple text-only queries if fast mode enabled
+        use_mini = st.session_state.get("use_fast_model", False) and not has_images
+        model = "gpt-4o-mini" if use_mini else "gpt-4o"
+
+        llm = ChatOpenAI(model=model, temperature=0, streaming=stream)
+
+        prompt_text = ""
+
+        # Add conversation context if available
+        if conversation_context:
+            prompt_text += f"""{conversation_context}
+---
+
+Based on the conversation history above and the following documents, please answer this question: {query}
+
+If this question refers to previous messages (using words like "it", "that", "this", etc.), use the conversation history to understand the context.
+
+"""
+        else:
+            prompt_text += f"""Based on the following documents, please answer this question: {query}
+
+"""
+
+        prompt_text += """
 
 CRITICAL INSTRUCTIONS FOR LOGICAL REASONING:
 1. If the question involves numerical comparisons or conditions, show your step-by-step reasoning
@@ -849,6 +1225,11 @@ Please be extra careful with:
         prompt_text += """
 Please provide a clear, comprehensive answer using the text, tables, and images above.
 
+IMPORTANT - Format mathematical formulas using LaTeX notation:
+- For inline math, use single dollar signs: $E = mc^2$
+- For display math (centered equations), use double dollar signs: $$E = mc^2$$
+- Example: The uncertainty principle is $$\\Delta x \\cdot \\Delta p \\geq \\frac{h}{4\\pi}$$
+
 If the question involves conditions, comparisons, or mathematical logic:
 1. State the relevant facts/values from the documents
 2. Show your step-by-step reasoning
@@ -873,8 +1254,13 @@ ANSWER:"""
                     })
 
         message = HumanMessage(content=message_content)
-        response = llm.invoke([message])
-        return response.content
+
+        if stream:
+            # Return streaming generator
+            return llm.stream([message])
+        else:
+            response = llm.invoke([message])
+            return response.content
 
     except Exception as e:
         st.error(f"Answer generation failed: {e}")
@@ -926,11 +1312,77 @@ def process_uploaded_files(uploaded_files):
 
 # Streamlit UI
 def main():
-    st.title("🤖 Multi-Modal RAG Chatbot")
+    st.title("🤖 Multi-Modal RAG Chatbot with Memory")
     st.markdown("Upload documents and chat with their content using AI-powered retrieval!")
 
-    # Sidebar for file upload
+    # Load persisted database on first run
+    if not st.session_state.db_loaded:
+        persisted_db = load_persisted_database()
+        if persisted_db:
+            st.session_state.vectorstore = persisted_db
+        st.session_state.db_loaded = True
+
+    # Sidebar for file upload and session management
     with st.sidebar:
+        st.header("💬 Chat Sessions")
+
+        # Session selector
+        all_threads = get_all_threads()
+
+        # New session button
+        if st.button("➕ New Session", type="primary"):
+            new_thread_id = create_new_thread()
+            st.session_state.current_session_id = new_thread_id
+            st.session_state.chat_history = []
+            st.success("Started new session!")
+            st.rerun()
+
+        # Display sessions
+        if all_threads:
+            st.subheader("Recent Sessions")
+            for thread in all_threads[:10]:  # Show last 10 sessions
+                thread_title = thread['title']
+                thread_id = thread['thread_id']
+
+                col1, col2 = st.columns([4, 1])
+                with col1:
+                    if st.button(
+                        f"📝 {thread_title}",
+                        key=f"thread_{thread_id}",
+                        help=f"Click to load"
+                    ):
+                        # Load this thread
+                        st.session_state.current_session_id = thread_id
+
+                        # Load messages from LangGraph checkpointer
+                        messages = get_conversation_history(thread_id)
+
+                        # Convert to chat history format for UI
+                        st.session_state.chat_history = []
+                        for msg in messages:
+                            if isinstance(msg, HumanMessage):
+                                st.session_state.chat_history.append({"role": "user", "content": msg.content})
+                            elif isinstance(msg, AIMessage):
+                                st.session_state.chat_history.append({"role": "assistant", "content": msg.content})
+
+                        st.rerun()
+
+                with col2:
+                    if st.button("🗑️", key=f"del_{thread_id}", help="Delete"):
+                        deactivate_thread(thread_id)
+                        if st.session_state.current_session_id == thread_id:
+                            st.session_state.current_session_id = None
+                            st.session_state.chat_history = []
+                        st.rerun()
+
+        # Show current session info
+        if st.session_state.current_session_id:
+            st.divider()
+            st.caption(f"**Current Session:** {get_thread_title(st.session_state.current_session_id)}")
+            st.caption(f"**Thread ID:** {st.session_state.current_session_id[:8]}...")
+
+        st.divider()
+
         st.header("📁 Document Upload")
 
         # Supported file types
@@ -958,6 +1410,22 @@ def main():
 
         st.divider()
 
+        # Performance settings
+        st.subheader("⚙️ Settings")
+        st.session_state.enable_validation = st.checkbox(
+            "Enable Answer Validation",
+            value=st.session_state.enable_validation,
+            help="Validates answer logic but adds ~2-3s per query"
+        )
+
+        st.session_state.use_fast_model = st.checkbox(
+            "🚀 Ultra-Fast Mode (GPT-4o-mini)",
+            value=st.session_state.use_fast_model,
+            help="Use GPT-4o-mini for all text-only queries. 3-5x faster and cheaper, slightly lower quality."
+        )
+
+        st.divider()
+
         # Show processed files
         if st.session_state.processed_files:
             st.subheader("📋 Processed Files")
@@ -968,12 +1436,23 @@ def main():
 
         # Clear button
         if st.button("Clear All Data"):
+            # Delete persisted database
+            persist_directory = "dbv1/chroma_db"
+            if os.path.exists(persist_directory):
+                try:
+                    shutil.rmtree(persist_directory)
+                    st.success(f"🗑️ Deleted persisted database at {persist_directory}")
+                except Exception as e:
+                    st.error(f"Error deleting persisted database: {e}")
+
+            # Clear session state
             st.session_state.chat_history = []
             st.session_state.vectorstore = None
             st.session_state.bm25_retriever = None
             st.session_state.ensemble_retriever = None
             st.session_state.processed_files = []
             st.session_state.processing_status = ""
+            st.session_state.db_loaded = False
             st.rerun()
 
     # Show processing status
@@ -994,20 +1473,137 @@ def main():
 
     # Chat input
     if prompt := st.chat_input("Ask a question about your documents..."):
-        # Add user message to chat history
+        # Create thread if doesn't exist
+        if not st.session_state.current_session_id:
+            st.session_state.current_session_id = create_new_thread()
+
+        # Update thread title with first message
+        messages = get_conversation_history(st.session_state.current_session_id)
+        if len(messages) == 0:
+            update_thread_title(st.session_state.current_session_id, prompt)
+
+        # Add user message to chat history (UI)
         st.session_state.chat_history.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
 
-        # Generate response
+        # Generate response with streaming
         with st.chat_message("assistant"):
             try:
-                # Use adaptive workflow for intelligent query processing
-                response = process_query_with_adaptive_workflow(prompt)
-                st.markdown(response)
+                # Get conversation history from database
+                conversation_messages = get_conversation_history(
+                    st.session_state.current_session_id
+                )
 
-                # Add assistant response to chat history
-                st.session_state.chat_history.append({"role": "assistant", "content": response})
+                # Get summarized context for token optimization
+                conversation_context = summarize_messages_for_context(conversation_messages) if conversation_messages else None
+                # Create placeholder for streaming response
+                response_placeholder = st.empty()
+                full_response = ""
+
+                # Prepare initial state with messages for LangGraph memory
+                initial_state = {
+                    "messages": conversation_messages + [HumanMessage(content=prompt)],  # Add user message
+                    "original_query": prompt,
+                    "complexity_assessment": None,
+                    "decomposition": None,
+                    "retrieved_docs": [],
+                    "final_answer": "",
+                    "validation_result": None,
+                    "regeneration_attempts": 0
+                }
+
+                # Config for LangGraph with thread_id for memory
+                config = {"configurable": {"thread_id": st.session_state.current_session_id}}
+
+                # Run workflow up to answer generation (non-streaming parts)
+                with st.spinner("🤔 Analyzing query and retrieving documents..."):
+                    # Get complexity and retrieval
+                    from langgraph.pregel import Pregel
+
+                    # Manually execute nodes to control streaming
+                    state = initial_state.copy()
+
+                    # Step 1: Assess complexity
+                    state.update(assess_query_complexity_node(state))
+                    assessment = state["complexity_assessment"]
+
+                    # Step 2: Route based on complexity
+                    if assessment.is_complex:
+                        state.update(decompose_query_node(state))
+                        state.update(hybrid_search_node(state))
+                    else:
+                        state.update(simple_search_node(state))
+
+                    retrieved_docs = state["retrieved_docs"]
+
+                # Display query analysis
+                with st.expander("🧠 Query Analysis", expanded=False):
+                    st.write("**Query:**", prompt)
+                    search_method = "🔍 **Search Method:** Hybrid (Dense Vector + Sparse BM25 with RRF)"
+                    if not st.session_state.ensemble_retriever:
+                        search_method = "🔍 **Search Method:** Dense Vector Only (Fallback)"
+                    st.write(search_method)
+
+                    if assessment.is_complex:
+                        st.write("🔄 **Complexity:** Complex - Using decomposition + hybrid search")
+                        st.write("**Reason:**", assessment.complexity_reason)
+                        if state.get("decomposition"):
+                            st.write("**Sub-queries:**")
+                            for i, sub_q in enumerate(state["decomposition"].sub_queries, 1):
+                                st.write(f"{i}. {sub_q}")
+                    else:
+                        st.write("⚡ **Complexity:** Simple - Direct hybrid search")
+                        st.write("**Reason:**", assessment.complexity_reason)
+
+                    st.write(f"**Documents retrieved:** {len(retrieved_docs)}")
+                    if st.session_state.ensemble_retriever:
+                        st.write("📊 **Retrieval Balance:** 40% BM25 (keyword) + 60% Vector (semantic)")
+
+                # Step 3: Generate answer with streaming and conversation context
+                if not retrieved_docs:
+                    full_response = "I don't have enough information to answer that question based on the provided documents."
+                    response_placeholder.markdown(full_response)
+                else:
+                    # Generate streaming response with conversation context
+                    if assessment.is_complex and state.get("decomposition"):
+                        stream_generator = generate_final_answer_with_decomposition(
+                            retrieved_docs, prompt, state["decomposition"],
+                            stream=True, conversation_context=conversation_context
+                        )
+                    else:
+                        stream_generator = generate_final_answer(
+                            retrieved_docs, prompt, stream=True,
+                            conversation_context=conversation_context
+                        )
+
+                    # Stream the response
+                    for chunk in stream_generator:
+                        if hasattr(chunk, 'content'):
+                            full_response += chunk.content
+                            response_placeholder.markdown(full_response + "▌")
+
+                    # Final response without cursor
+                    response_placeholder.markdown(full_response)
+
+                # Save conversation to database
+                try:
+                    final_messages = conversation_messages + [
+                        HumanMessage(content=prompt),
+                        AIMessage(content=full_response)
+                    ]
+
+                    # Save messages to our database
+                    save_messages_to_db(st.session_state.current_session_id, final_messages)
+
+                except Exception as e:
+                    st.warning(f"Memory save error: {e}")
+
+                # Update thread timestamp
+                update_thread_timestamp(st.session_state.current_session_id)
+
+                # Add assistant response to chat history (UI)
+                st.session_state.chat_history.append({"role": "assistant", "content": full_response})
 
             except Exception as e:
                 error_msg = f"Sorry, I encountered an error: {e}"

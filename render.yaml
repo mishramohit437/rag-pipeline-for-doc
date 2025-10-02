@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: chatbot-rag-app
+    env: docker
+    dockerfilePath: ./Dockerfile
+    region: oregon
+    plan: standard
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: PORT
+        value: 8501
+    healthCheckPath: /_stcore/health
+    autoDeploy: true

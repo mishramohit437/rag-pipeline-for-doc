@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+venv/
+env/
+ENV/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project specific
+*.ipynb
+.env
+docs/
+test_files/
+dbv1/
+*.db
+*.db-shm
+*.db-wal
+sessions_metadata.db*
+langgraph_checkpoints.db*
+
+# Git
+.git/
+.gitignore
+
+# Fly.io
+fly.toml
+
+# Notebooks
+multi-model-rag.ipynb
+server.py
